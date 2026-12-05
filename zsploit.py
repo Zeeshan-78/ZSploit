@@ -1,25 +1,9 @@
 #!/usr/bin/env python3
 """
-Z-Sploit — Security Assessment & Audit Toolkit
-================================================
-A guided, menu-driven wrapper around standard security-scanning tools
-(Nmap, Nikto, Lynis, WhatWeb, Wget, Metasploit, Tor). It automates running
-and logging these tools and explains results in plain language — it does
-not implement any custom exploit or attack code of its own.
-
-Covers: network vulnerability scanning, web vulnerability scanning, local
-system auditing, IP/hosting reconnaissance, website mirroring, and scan
-history/logging — all from a single interactive menu.
-
-Author:     Zeeshan Ali
-Compatible: Termux (Android) | Kali Linux / Debian-based distros
-
-IMPORTANT: Only use this tool against systems you own or have explicit,
-written authorization to test. Unauthorized scanning is illegal in most
-jurisdictions.
+Z-Sploit - Modular Penetration Testing Framework
+Author: Zeeshan Ali
+Compatible with: Termux (Android) | Kali Linux
 """
-
-ZSPLOIT_VERSION = "2.0.0"
 
 import os
 import sys
@@ -44,8 +28,6 @@ DEFAULT_CONFIG = {
     "auto_save_logs": True,     # save every scan's output + a history entry
     "last_target": "",          # convenience: reused as the input default
     "theme": "classic",         # classic | matrix | crimson | mono
-    "display_mode": "professional",  # professional | classic (ASCII-art banners)
-    "explain_mode": True,       # show plain-language summaries after scans
 }
 
 
@@ -73,60 +55,23 @@ def save_config(cfg: dict):
         print(f"[!] Could not save config: {e}")
 
 
-def run_cmd(cmd: str, buffer: list = None, timeout: float = None) -> int:
+def run_cmd(cmd: str, buffer: list = None) -> int:
     """
     Run an external command, printing its output live (same visible
     behavior as os.system) while also capturing every line into
     `buffer` (if given) so it can be written to a scan log afterward.
-    Returns the process's exit code (or 124, matching the standard
-    'timeout' command's convention, if the process was killed for
-    running past `timeout` seconds).
-
-    `timeout` is a safety net for commands that can have no natural
-    end on some real-world inputs — e.g. mirroring a site with
-    combinatorial/faceted-search links (confirmed in testing: some
-    sites generate effectively unlimited crawlable URLs) could
-    otherwise run indefinitely despite wget's own per-request timeout.
+    Returns the process's exit code.
     """
-    import threading
-    import signal
     try:
         proc = subprocess.Popen(
             cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, bufsize=1,
-            # Needed so the WHOLE process group (the shell AND whatever
-            # it spawns, e.g. wget) can be killed together on timeout —
-            # proc.kill() alone only kills the shell wrapper, leaving
-            # real commands like wget running orphaned in the background.
-            start_new_session=True,
+            text=True, bufsize=1
         )
-        timed_out = {"flag": False}
-        timer = None
-        if timeout:
-            def _kill():
-                timed_out["flag"] = True
-                try:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                except ProcessLookupError:
-                    pass  # already exited on its own
-            timer = threading.Timer(timeout, _kill)
-            timer.daemon = True
-            timer.start()
-
         for line in proc.stdout:
             print(line, end="")
             if buffer is not None:
                 buffer.append(line)
         proc.wait()
-
-        if timer:
-            timer.cancel()
-        if timed_out["flag"]:
-            msg = f"[!] Command exceeded {timeout}s and was stopped.\n"
-            print(msg, end="")
-            if buffer is not None:
-                buffer.append(msg)
-            return 124
         return proc.returncode
     except Exception as e:
         msg = f"[!] Command failed to run: {e}\n"
@@ -279,43 +224,23 @@ def check_tool(display_name, binary, install_fn):
     """
     Check if `binary` is on PATH.
     If found  → print confirmation and return True.
-    If absent → install via install_fn, then MANDATORY re-check that the
-    binary actually ended up on PATH afterward — the installer's exit
-    code alone isn't trusted (it can report success even when the
-    binary didn't land somewhere PATH can see, e.g. wrong repo, partial
-    install, or a quirky package). Only a real post-install
-    shutil.which() hit counts as success.
+    If absent → install via install_fn and return result.
     """
     print(f"\n{cyan('▶')} Checking {bold(display_name)} ...", end=" ", flush=True)
-    # Shorter pause here: shutil.which() below is instant (just a PATH
-    # lookup), and this runs on EVERY startup for EVERY tool — the old
-    # 0.3s added up to 2.4+ seconds of pure sleep across 8 tools on every
-    # single launch for no functional reason, once everything's already
-    # installed (the common case after first setup).
-    pause(0.08)
+    pause(0.3)
 
     if shutil.which(binary):
         print(green("✔  Already installed — OK"))
         return True
-
-    print(yellow("✘  Not found — installing ..."))
-    ret = install_fn()
-
-    # Mandatory re-check: don't trust the installer's exit code alone.
-    print(f"   {cyan('▶')} Re-checking {display_name} after install ...", end=" ", flush=True)
-    pause(0.3)
-    if ret == 0 and shutil.which(binary):
-        print(green(f"✔  {display_name} confirmed installed and on PATH."))
-        return True
-
-    print(red(f"✘  {display_name} still not found after install attempt."))
-    if ret != 0:
-        print(red(f"   (installer reported an error — exit status {ret})"))
     else:
-        print(red("   (installer reported success, but the binary isn't on PATH — "
-                   "may need a fresh shell/PATH refresh, or the package name is wrong)"))
-    print(red(f"   ✘  Failed to install {display_name}. Check your connection/permissions."))
-    return False
+        print(yellow("✘  Not found — installing ..."))
+        ret = install_fn()
+        if ret == 0:
+            print(green(f"   ✔  {display_name} installed successfully."))
+            return True
+        else:
+            print(red(f"   ✘  Failed to install {display_name}. Check your connection/permissions."))
+            return False
 
 # ── Individual install functions ───────────────
 
@@ -378,10 +303,18 @@ def _target_reachable(ip: str) -> bool:
     targets block ICMP but are still scannable, so this never blocks
     the scan, it just explains likely 'no route' failures in advance.
     """
-    flag = "-n" if ENV == "unknown" and os.name == "nt" else "-c"
+    # Windows uses -n for count; Linux/macOS/Termux use -c.
+    count_flag = "-n" if os.name == "nt" else "-c"
+    # Timeout flag differs by platform:
+    #   Linux (glibc ping, iputils): -W <seconds>  (uppercase W)
+    #   Android/Termux (busybox ping): -w <seconds> (lowercase w)
+    #   macOS: -W <milliseconds>
+    # Using lowercase -w is accepted by both busybox AND iputils, so it's
+    # the safe cross-platform choice for Termux + Kali.
+    timeout_flag = "-w"
     try:
         result = subprocess.run(
-            ["ping", flag, "1", "-W", "2", ip],
+            ["ping", count_flag, "1", timeout_flag, "2", ip],
             capture_output=True, text=True, timeout=5
         )
         return result.returncode == 0
@@ -429,35 +362,8 @@ def bootstrap():
     pause(1.0)
 
 # ─────────────────────────────────────────────
-#  Banners
+#  Banners (Metasploit-style random banner roulette)
 # ─────────────────────────────────────────────
-
-# Clean, professional banner — the default look. The old ASCII-art/skull
-# banners below are kept and still available via Settings → Display mode
-# → "classic", for anyone who liked the original rotating-banner look.
-def _banner_professional() -> str:
-    """
-    Built as a function (not a static string) so it can show the
-    current ZSPLOIT_VERSION without the two ever drifting out of sync.
-    The border width is computed FROM the content width rather than
-    hand-typed, which previously caused a real bug: a manually-typed
-    Unicode border was 2 characters narrower than the content lines,
-    making the box visibly misaligned. Computing it guarantees they
-    can never mismatch again, however the content lines change.
-    """
-    inner_width = 56
-    lines = [
-        "",
-        "Z - S P L O I T".center(inner_width),
-        "Security Assessment & Audit Toolkit".center(inner_width),
-        f"v{ZSPLOIT_VERSION}".center(inner_width),
-        "",
-    ]
-    border = "═" * inner_width
-    rows = [f"╔{border}╗"]
-    rows += [f"║{line.ljust(inner_width)}║" for line in lines]
-    rows.append(f"╚{border}╝")
-    return "\n".join(rows) + "\n"
 
 BANNER_1 = r"""
  ______     _____       _       _ _
@@ -573,24 +479,18 @@ def random_banner():
 def welcome():
     clear()
     width = 58
-    cfg = load_config()
-    display_mode = cfg.get("display_mode", "professional")
-
-    if display_mode == "classic":
-        print(cyan(random_banner()))
-        print(bold(white("Z-Sploit".center(width))))
-        print(cyan("Zeeshan Ali".center(width)))
-    else:
-        print(cyan(_banner_professional()))
-
+    print(cyan(random_banner()))
+    print(bold(white("Z-Sploit".center(width))))
+    print(cyan("Zeeshan Ali".center(width)))
     print()
     print("─" * width)
     desc = (
-        "Z-Sploit scans websites, networks, and this device\n"
-        "for common security weaknesses, and explains what it\n"
-        "finds in plain language — no security background needed.\n"
-        "\n"
-        "Only use it on things you own or have permission to test."
+        "Z-Sploit is a modular, terminal-based penetration\n"
+        "testing framework designed for Termux and Kali Linux.\n"
+        "It combines network scanning, web and system\n"
+        "vulnerability assessment, and Metasploit exploitation\n"
+        "into a single, guided workflow — no manual chaining\n"
+        "required."
     )
     for line in desc.splitlines():
         print(line.center(width))
@@ -604,42 +504,22 @@ def welcome():
 # ─────────────────────────────────────────────
 #  Self-Update (git pull from Z-Sploit repo)
 # ─────────────────────────────────────────────
-ZSPLOIT_REPO_URL = "https://github.com/Zeeshan-78/ZSploit.git"
+ZSPLOIT_REPO_URL = "https://github.com/Zeeshan-Ali78/Z-Sploit.git"
 
 def get_script_dir():
     return os.path.dirname(os.path.abspath(__file__))
-
-UPDATE_CHECK_CACHE_PATH = os.path.join(LOG_DIR, "update_check_cache.json")
-UPDATE_CHECK_INTERVAL_SECONDS = 24 * 60 * 60  # once per day
-
 
 def check_for_updates():
     """
     Check if the local copy is inside a git repo tied to the Z-Sploit
     GitHub repo. If so, fetch + report whether updates are available.
-    Returns True if updates are available, False otherwise (or None if
-    not a git checkout / on error).
-
-    Cached for 24 hours: a 'git fetch' can take up to 30 seconds on a
-    slow connection, and re-running it on every single startup (every
-    launch of the script) made the welcome screen wait on the network
-    every time even though the answer rarely changes within a day.
-    Within the cache window, this returns instantly with no network call.
+    Returns True if updates are available, False otherwise (or on error).
     """
     repo_dir = get_script_dir()
     git_dir = os.path.join(repo_dir, ".git")
+
     if not os.path.isdir(git_dir):
         return None  # not a git checkout
-
-    now = time.time()
-    try:
-        if os.path.exists(UPDATE_CHECK_CACHE_PATH):
-            with open(UPDATE_CHECK_CACHE_PATH, "r") as f:
-                cache = json.load(f)
-            if now - cache.get("checked_at", 0) < UPDATE_CHECK_INTERVAL_SECONDS:
-                return cache.get("update_available")
-    except (json.JSONDecodeError, OSError):
-        pass  # corrupt/unreadable cache — fall through and re-check for real
 
     try:
         subprocess.run(
@@ -654,18 +534,9 @@ def check_for_updates():
             ["git", "-C", repo_dir, "rev-parse", "@{u}"],
             check=True, capture_output=True, text=True
         ).stdout.strip()
-        result = local != remote
+        return local != remote
     except Exception:
-        result = None
-
-    try:
-        os.makedirs(LOG_DIR, exist_ok=True)
-        with open(UPDATE_CHECK_CACHE_PATH, "w") as f:
-            json.dump({"checked_at": now, "update_available": result}, f)
-    except OSError:
-        pass  # caching failure shouldn't block the actual result
-
-    return result
+        return None
 
 
 def show_scan_history():
@@ -710,13 +581,9 @@ def show_settings():
         print(f"    {white('3')}  Last target (convenience): {yellow(cfg.get('last_target','') or '(none)')}")
         print(f"    {white('4')}  Color theme              : {yellow(cfg.get('theme','classic'))}  "
               f"(options: {', '.join(THEMES.keys())})")
-        print(f"    {white('5')}  Display mode             : {yellow(cfg.get('display_mode','professional'))}  "
-              f"(professional / classic)")
-        print(f"    {white('6')}  Plain-language summaries : {yellow(str(cfg.get('explain_mode', True)))}  "
-              f"(explains results in simple terms after each scan)")
-        print(f"    {white('7')}  Back to main menu")
+        print(f"    {white('5')}  Back to main menu")
 
-        choice = input(bold("\n    Change which setting? [1-7]: ")).strip()
+        choice = input(bold("\n    Change which setting? [1-5]: ")).strip()
 
         if choice == "1":
             val = input("    New timing (T1-T5): ").strip().upper()
@@ -744,21 +611,9 @@ def show_settings():
             else:
                 print(red(f"    Invalid — choose one of: {', '.join(THEMES.keys())}."))
         elif choice == "5":
-            val = input("    New display mode (professional/classic): ").strip().lower()
-            if val in ("professional", "classic"):
-                cfg["display_mode"] = val
-                save_config(cfg)
-                print(green(f"    [✔] Display mode set to '{val}'. Takes effect on next screen clear / restart."))
-            else:
-                print(red("    Invalid — must be 'professional' or 'classic'."))
-        elif choice == "6":
-            cfg["explain_mode"] = not cfg.get("explain_mode", True)
-            save_config(cfg)
-            print(green(f"    [✔] Plain-language summaries set to {cfg['explain_mode']}."))
-        elif choice == "7":
             return
         else:
-            print(red("    Please enter 1, 2, 3, 4, 5, 6, or 7."))
+            print(red("    Please enter 1, 2, 3, 4, or 5."))
 
 
 def run_update():
@@ -811,20 +666,8 @@ def run_update():
                 if result.returncode == 0:
                     print(green(f"[✔] Cloned latest Z-Sploit into: {dest}"))
                 else:
-                    stderr = result.stderr.strip()
-                    if "could not read Username" in stderr or "not found" in stderr.lower():
-                        print(red(
-                            f"[!] The repository URL doesn't seem to exist or isn't "
-                            f"public: {ZSPLOIT_REPO_URL}"
-                        ))
-                        print(yellow(
-                            "    This URL is configured in the script itself "
-                            "(ZSPLOIT_REPO_URL) — if you have the correct repo "
-                            "link, edit that line near the top of zsploit.py."
-                        ))
-                    else:
-                        print(red("[!] Clone failed:"))
-                        print(red(stderr))
+                    print(red("[!] Clone failed:"))
+                    print(red(result.stderr.strip()))
             except FileNotFoundError:
                 print(red("[!] 'git' is not installed. Install it first (e.g. 'apt install git' or 'pkg install git')."))
             except subprocess.TimeoutExpired:
@@ -864,22 +707,19 @@ def show_help():
   touches a remote target.
 
 {bold('MAIN MENU OPTIONS')}
-  1  Network Vulnerability  Runs Nmap in stages, efficiently:
-     Scan                   first a full port-range scan
-                           (-p-, all 65535 ports) to find
-                           every open port, then version
-                           (-sV) + default script (-sC)
-                           detection targeted only at the
-                           ports actually found open (no
-                           port gets scanned twice), plus a
-                           UDP top-ports scan and OS
-                           detection (-O, if capable). On
-                           Termux/Android, SYN scan and OS
-                           detection are automatically
-                           skipped in favor of TCP Connect
-                           (-sT) — raw sockets are blocked by
-                           the OS there even as root, so this
-                           avoids silent failures.
+  1  Network Vulnerability  Runs Nmap through several
+     Scan                   techniques: a combined top-1000
+                           port + version (-sV) + default
+                           script (-sC) scan, a full port
+                           range scan (-p-), a UDP top-ports
+                           scan, and OS detection (-O, if
+                           capable). On Termux/Android, SYN
+                           scan and OS detection are
+                           automatically skipped in favor of
+                           TCP Connect (-sT) — raw sockets
+                           are blocked by the OS there even
+                           as root, so this avoids silent
+                           failures.
   2  Web Vulnerability      Runs Nikto + Nmap HTTP NSE
      Scan                   scripts against the target's
                            web server(s).
@@ -922,13 +762,10 @@ def show_help():
   9  Settings              View/change Nmap timing template
                            (T1-T5), toggle auto-saving of
                            scan logs, clear the saved
-                           last-target, switch the color
+                           last-target, or switch the color
                            theme (classic/matrix/crimson/
-                           mono), switch between the clean
-                           professional look and the classic
-                           ASCII-art banners, or turn the
-                           plain-language "In Plain English"
-                           summary boxes on/off. Stored in
+                           mono — applies immediately, no
+                           restart needed). Stored in
                            ~/.zsploit_config.json.
  10  Help                  Shows this help screen.
  11  Update                Pulls the latest Z-Sploit from
@@ -1014,127 +851,6 @@ def validate_ip(ip: str) -> bool:
 _NMAP_DIAGNOSED = None  # None = not checked yet this session; True/False = cached result
 
 
-def _get_local_ip() -> str:
-    """
-    Best-effort local/source IP detection (no real packets sent — this
-    just asks the OS which interface/address it WOULD use for an
-    outbound connection, via a UDP socket that's never actually
-    connected to anything).
-    """
-    import socket as _socket
-    try:
-        s = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
-        s.settimeout(1)
-        s.connect(("8.8.8.8", 80))
-        ip = s.getsockname()[0]
-        s.close()
-        return ip
-    except Exception:
-        return ""
-
-
-def _looks_like_real_local_ip(ip: str) -> bool:
-    """
-    Sanity-check a detected 'local IP' before trusting it enough to
-    pass to nmap -S. If the detection trick couldn't actually reach
-    the internet (sandboxed/restricted network), it can silently
-    return a bogus/reserved address (TEST-NET ranges, 0.0.0.0, etc.) —
-    confirmed in testing that using -S with such a wrong address makes
-    nmap scans take 100x longer (or hang) instead of helping. Rejects
-    those; accepts normal private ranges and anything else plausible.
-    """
-    if not ip or ip in ("0.0.0.0", "127.0.0.1"):
-        return False
-    bad_prefixes = ("192.0.2.", "198.51.100.", "203.0.113.", "169.254.")
-    return not any(ip.startswith(p) for p in bad_prefixes)
-
-
-def nmap_route_workaround_flags() -> str:
-    """
-    Known Termux/Android fix for Nmap's 'setup_target: failed to
-    determine route' error: Nmap always tries to read the kernel
-    routing table during target setup (even for -sT), and Android
-    blocks that for unprivileged apps regardless of root.
-
-    -Pn (skip host-discovery ping) is always safe and confirmed fast
-    in testing. -S (explicit source IP) is only added when the
-    detected local IP passes a sanity check — confirmed in testing
-    that -S with a WRONG address makes scans ~100x slower instead of
-    fixing anything, so it's better to skip it than guess wrong.
-
-    Returns an empty string on non-Termux.
-    """
-    if ENV != "termux":
-        return ""
-    local_ip = _get_local_ip()
-    if _looks_like_real_local_ip(local_ip):
-        return f"-Pn -S {local_ip}"
-    return "-Pn"
-
-
-RISK_COLORS = {"Low": green, "Medium": yellow, "High": red, "Unknown": white}
-
-
-def _box_row(plain_text: str, width: int, colorize=None) -> str:
-    """
-    Builds one bordered row: pads to `width` using the PLAIN text's
-    length (ANSI color codes are invisible on screen but count toward
-    len(), so padding must be computed before colorizing — otherwise
-    colored lines end up shorter than they should and the box's right
-    border drifts out of alignment).
-    """
-    padded = plain_text.ljust(width - 2)
-    shown = colorize(padded) if colorize else padded
-    return cyan("║") + shown + cyan("║")
-
-
-def print_plain_summary(title: str, risk: str, points: list, next_steps: list = None):
-    """
-    Prints a boxed, plain-language explanation after a scan — no jargon,
-    aimed at someone with no security background. `points` are short
-    "what we found" sentences; `next_steps` are optional suggestions.
-    Controlled by the 'explain_mode' setting (Settings → option 6).
-    """
-    cfg = load_config()
-    if not cfg.get("explain_mode", True):
-        return
-
-    risk_color = RISK_COLORS.get(risk, white)
-    width = 58
-    print()
-    print(cyan("╔" + "═" * (width - 2) + "╗"))
-    print(_box_row(f" In Plain English: {title}", width, lambda s: bold(white(s))))
-    print(cyan("╠" + "═" * (width - 2) + "╣"))
-    print(_box_row(f" Overall risk level: {risk}", width, lambda s: s.replace(risk, risk_color(risk))))
-    print(_box_row("", width))
-    print(_box_row(" What we found:", width, bold))
-    for p in points:
-        for line in _wrap_text(p, width - 6):
-            print(_box_row(f"   {line}", width))
-    if next_steps:
-        print(_box_row("", width))
-        print(_box_row(" What to do next:", width, bold))
-        for s in next_steps:
-            for line in _wrap_text(s, width - 6):
-                print(_box_row(f"   {line}", width))
-    print(cyan("╚" + "═" * (width - 2) + "╝"))
-
-
-def _wrap_text(text: str, width: int) -> list:
-    """Simple word-wrap so long sentences don't break the summary box."""
-    words = text.split()
-    lines, current = [], ""
-    for w in words:
-        if len(current) + len(w) + 1 > width:
-            lines.append(current)
-            current = w
-        else:
-            current = f"{current} {w}".strip()
-    if current:
-        lines.append(current)
-    return lines or [""]
-
-
 def diagnose_nmap(force: bool = False) -> bool:
     """
     Pre-flight sanity check, run before any nmap-based scan: confirms
@@ -1168,23 +884,23 @@ def diagnose_nmap(force: bool = False) -> bool:
 
     print(yellow("[Diagnose] Testing real scan capability against a known-good host"))
     print(yellow("           (scanme.nmap.org — provided by the Nmap project for this) ..."))
-    route_flags = nmap_route_workaround_flags()
     buf2 = []
-    ret2 = run_cmd(f"nmap -sT -p 80 --open -T4 {route_flags} scanme.nmap.org", buf2)
+    # NOTE: do NOT use --open here — if port 80 happens to be filtered/closed
+    # on scanme.nmap.org at this moment, --open would suppress it from the
+    # output and "80/tcp" would never appear, making a *working* nmap look
+    # broken. We only need to know the host was reached and nmap ran, so we
+    # check for "Host is up" or any port state line (open, closed, filtered).
+    # -Pn skips ICMP host-discovery ping — carriers/mobile-data on Android
+    # block ICMP, which makes nmap report "failed to determine route" even
+    # when the network and nmap binary are both perfectly fine.
+    ret2 = run_cmd("nmap -sT -Pn -p 80 -T4 scanme.nmap.org", buf2)
     text2 = "".join(buf2)
-
-    if "failed to determine route" in text2.lower() and route_flags == "":
-        # On Termux this almost always means the known routing-table
-        # restriction (see nmap_route_workaround_flags) — retry once
-        # with the workaround before concluding it's a real failure.
-        print(yellow("    [i] Hit the known Termux routing issue — retrying with -Pn -S <local-ip> ..."))
-        local_ip = _get_local_ip()
-        if local_ip:
-            buf2 = []
-            ret2 = run_cmd(f"nmap -sT -p 80 --open -T4 -Pn -S {local_ip} scanme.nmap.org", buf2)
-            text2 = "".join(buf2)
-
-    if ret2 == 0 and ("80/tcp" in text2 or "Host is up" in text2):
+    host_reached = (
+        "Host is up" in text2
+        or "80/tcp" in text2          # any state: open, closed, filtered
+        or "Nmap scan report" in text2
+    )
+    if ret2 == 0 and host_reached:
         print(green("[✔] Test scan succeeded — Nmap and this network can reach and scan hosts."))
         _NMAP_DIAGNOSED = True
         return True
@@ -1224,12 +940,8 @@ def run_vulnerability_scan(ip: str):
         return
 
     if not diagnose_nmap():
-        print(yellow(
-            "\n[i] The diagnostic above failed (often just because the test "
-            "site scanme.nmap.org specifically is blocked/unreachable on "
-            "this network — that does NOT mean your actual target will "
-            "fail). Proceeding with the real scan anyway ..."
-        ))
+        print(red("\n[!] Stopping — fix the issue above before scanning (see Scan History / logs)."))
+        return
 
     if not _target_reachable(ip):
         print(yellow(
@@ -1268,85 +980,45 @@ def run_vulnerability_scan(ip: str):
     port_scan_flag = "-sS" if has_root else "-sT"
     port_scan_name = "SYN (stealth)" if has_root else "TCP Connect"
 
-    # Known Termux/Android fix for "failed to determine route": Nmap
-    # can't read the kernel routing table there (even as root), so we
-    # pre-supply the source IP and skip the ping-based route check.
-    route_flags = nmap_route_workaround_flags()
-    if route_flags:
-        print(yellow(
-            f"\n[i] Termux detected — applying the routing workaround "
-            f"({route_flags}) to avoid 'failed to determine route' errors."
-        ))
+    phases = [
+        # Combined into one nmap run (instead of 3 separate ones) so
+        # host discovery only happens once — much faster, same coverage.
+        (f"TCP {port_scan_name} + version + script scan (top 1000 ports)",
+         f"nmap {port_scan_flag} -Pn -sV -sC --open -{timing} {ip}"),
 
-    # -v + --stats-every: nmap otherwise prints NOTHING while a phase
-    # runs (confirmed in testing) — on a very slow connection a silent
-    # multi-minute scan looks exactly like it's stuck/broken. These
-    # give live "Discovered open port..." / periodic "% done" output.
-    # --host-timeout bounds the worst case so a truly unreachable or
-    # extremely slow target doesn't hang indefinitely either.
-    live_flags = "-v --stats-every 10s --host-timeout 5m"
+        ("Full port range scan (-p-) — catches non-standard ports",
+         f"nmap {port_scan_flag} -Pn -p- --open -{timing} {ip}"),
+    ]
+
+    # UDP scan (-sU) also needs raw sockets — same restriction as -sS and -O.
+    # On Termux/Android the kernel blocks raw sockets regardless of root,
+    # so -sU will fail or silently return nothing there; skip it entirely.
+    # On Kali/Debian we only run it when we actually have root (raw socket access).
+    if has_root:
+        phases.append((
+            "UDP scan, top 20 ports (-sU) — slower, often filtered",
+            f"nmap -sU -Pn --top-ports 20 --open -{timing} {ip}"
+        ))
+        phases.append((
+            "OS detection (-O)",
+            f"nmap -O -Pn {ip}"
+        ))
+    elif ENV == "termux":
+        print(yellow("[!] Skipping UDP scan (-sU) and OS detection (-O) — both need raw sockets, blocked on Termux/Android regardless of root."))
+    else:
+        print(yellow("[!] Skipping UDP scan (-sU) and OS detection (-O) — both require root/raw-socket access."))
 
     log_buffer = []
-
-    # Step 1: find every open port across the FULL range in one pass
-    # (fast — no service/version probing yet).
-    label = f"{port_scan_name} full port range scan (-p-)"
-    cmd = f"nmap {port_scan_flag} -p- --open -{timing} {live_flags} {route_flags} {ip}"
-    print(yellow(f"\n[Nmap] {label} ..."))
-    log_buffer.append(f"\n=== {label} ===\n$ {cmd}\n")
-    run_cmd(cmd, log_buffer)
-
-    # Step 2: run -sV -sC ONLY against the ports just found open, instead
-    # of separately re-scanning the top-1000 (which would re-check every
-    # common port — 80, 443, 22, etc. — a second time for no reason, since
-    # the full-range scan above already covers that exact range).
-    discovered_ports = sorted(set(int(m) for m in re.findall(
-        r"^(\d+)/tcp[ \t]+open[ \t]+", "".join(log_buffer), re.MULTILINE
-    )))
-    if discovered_ports:
-        port_list = ",".join(str(p) for p in discovered_ports)
-        label = f"Service & script detection on {len(discovered_ports)} open port(s)"
-        cmd = f"nmap -sV -sC -p {port_list} --open -{timing} {live_flags} {route_flags} {ip}"
+    for label, cmd in phases:
         print(yellow(f"\n[Nmap] {label} ..."))
         log_buffer.append(f"\n=== {label} ===\n$ {cmd}\n")
         run_cmd(cmd, log_buffer)
-    else:
-        print(yellow("\n[Nmap] No open TCP ports found — skipping service/version detection."))
-
-    label = "UDP scan, top 20 ports (-sU) — slower, often filtered"
-    cmd = f"nmap -sU --top-ports 20 --open -{timing} {live_flags} {route_flags} {ip}"
-    print(yellow(f"\n[Nmap] {label} ..."))
-    log_buffer.append(f"\n=== {label} ===\n$ {cmd}\n")
-    run_cmd(cmd, log_buffer)
-
-    if has_root:
-        label = "OS detection (-O)"
-        cmd = f"nmap -O {live_flags} {ip}"
-        print(yellow(f"\n[Nmap] {label} ..."))
-        log_buffer.append(f"\n=== {label} ===\n$ {cmd}\n")
-        run_cmd(cmd, log_buffer)
-    elif ENV == "termux":
-        print(yellow("[!] Skipping OS detection (-O) — blocked on Termux/Android regardless of root."))
-    else:
-        print(yellow("[!] Skipping OS detection (-O) — requires root."))
 
     # ── Parsed summary table: open ports found across all phases ──
     full_text = "".join(log_buffer)
-    raw_matches = re.findall(
-        r"^(\d+/(?:tcp|udp))[ \t]+open[ \t]+(\S+(?:[ \t]+.*)?)$", full_text, re.MULTILINE
-    )
-    # The same port can appear in multiple phases with different levels of
-    # detail (e.g. "open https" from an early phase vs "open ssl/https
-    # github.com" once -sV finishes) — dedupe by port/protocol, keeping
-    # whichever line has the most detail (the longest one), rather than by
-    # exact line text, which previously let the same port show up twice.
-    best_by_port = {}
-    for port_proto, rest in raw_matches:
-        full_line = f"{port_proto} open  {rest}"
-        if port_proto not in best_by_port or len(rest) > len(best_by_port[port_proto][1]):
-            best_by_port[port_proto] = (full_line, rest)
-    port_lines = sorted((v[0] for v in best_by_port.values()),
-                         key=lambda line: int(line.split("/")[0]))
+    port_lines = sorted(set(re.findall(
+        r"^(\d+/(?:tcp|udp)[ \t]+open[ \t]+\S+(?:[ \t]+.*)?)$", full_text, re.MULTILINE
+    )))
     print(white("\n    ── Open Ports Summary ──"))
     if port_lines:
         print(f"    {yellow('PORT/PROTO'.ljust(14))}{yellow('STATE'.ljust(8))}{yellow('SERVICE / VERSION')}")
@@ -1358,80 +1030,6 @@ def run_vulnerability_scan(ip: str):
             print(f"    {white(port_proto.ljust(14))}{green(state.ljust(8))}{white(rest)}")
     else:
         print("    No open ports found across any scan phase.")
-
-        # Explain WHY — nmap's --open flag hides filtered/closed ports
-        # entirely, so "nothing shown" is ambiguous on its own: it could
-        # mean genuinely nothing is open, OR a CDN/WAF/firewall silently
-        # filtered the scan traffic (very common on CDN-fronted sites —
-        # this is exactly what a security-focused CDN like Hostinger's
-        # is supposed to do to scan-like traffic).
-        not_shown = re.findall(
-            r"Not shown:\s+(\d+)\s+([\w|]+)\s+(?:tcp|udp)?\s*ports?", full_text
-        )
-        if not_shown:
-            print(yellow("\n    [i] Why nothing shows: nmap's --open flag hides any port that"))
-            print(yellow("        isn't open. Here's what it actually found per phase:"))
-            for count, state in not_shown:
-                print(f"        {white(count)} port(s) reported as {yellow(state)}")
-            if any(state == "filtered" for _, state in not_shown):
-                print(yellow(
-                    "\n        'filtered' means something (commonly a CDN/WAF/firewall — "
-                    "Hostinger's edge included) is silently dropping the scan packets "
-                    "rather than responding. This is usually intentional anti-scanning "
-                    "protection on the hosting/CDN side, not a bug in Zsploit or proof "
-                    "the ports are actually closed."
-                ))
-        else:
-            print(yellow(
-                "    [i] No 'Not shown' summary line found in the output either — "
-                "check the full log for errors (e.g. a timed-out phase)."
-            ))
-
-    # ── Plain-language translation of the results ──
-    PORT_MEANINGS = {
-        21:   ("file transfer (FTP)", "High", "FTP often sends passwords in plain text — avoid exposing it directly to the internet."),
-        22:   ("remote login (SSH)", "Medium", "Normal for servers you manage remotely, but make sure it uses a strong password or key, not a weak/default one."),
-        23:   ("remote login without encryption (Telnet)", "High", "Telnet is outdated and sends everything — including passwords — unencrypted. Disable it if possible."),
-        25:   ("sending email (SMTP)", "Medium", "Make sure this isn't an open mail relay anyone can abuse to send spam."),
-        80:   ("regular website traffic (HTTP)", "Low", "Normal for a public website."),
-        443:  ("secure website traffic (HTTPS)", "Low", "Normal and expected for a public website."),
-        3306: ("a MySQL database", "High", "Databases generally should not be reachable directly from the internet."),
-        5432: ("a PostgreSQL database", "High", "Databases generally should not be reachable directly from the internet."),
-        6379: ("a Redis database", "High", "Redis is often unauthenticated by default — this is a common and serious misconfiguration."),
-        27017:("a MongoDB database", "High", "Databases generally should not be reachable directly from the internet."),
-        3389: ("remote desktop access (RDP)", "High", "Exposing remote desktop directly to the internet is a common attack target."),
-        8080: ("an alternate web server/admin panel", "Medium", "Worth confirming this is intentional and password-protected."),
-    }
-    plain_points, plain_steps, risk_levels = [], [], []
-    for pl in port_lines:
-        try:
-            port_num = int(pl.split("/")[0])
-        except ValueError:
-            continue
-        if port_num in PORT_MEANINGS:
-            meaning, risk, advice = PORT_MEANINGS[port_num]
-            plain_points.append(f"Port {port_num} is open — this is typically used for {meaning}.")
-            plain_steps.append(advice)
-            risk_levels.append(risk)
-        else:
-            plain_points.append(f"Port {port_num} is open — this is a less common port, worth checking what's running on it.")
-            risk_levels.append("Medium")
-
-    if not port_lines:
-        if "filtered" in full_text.lower():
-            overall_risk = "Low"
-            plain_points = [
-                "No open doors (ports) were visible from the outside.",
-                "This usually means a firewall or CDN is actively blocking scan attempts — generally a good sign, not a problem.",
-            ]
-        else:
-            overall_risk = "Low"
-            plain_points = ["No open doors (ports) were found — nothing appears to be directly exposed."]
-        plain_steps = []
-    else:
-        overall_risk = "High" if "High" in risk_levels else ("Medium" if "Medium" in risk_levels else "Low")
-
-    print_plain_summary("Network Scan", overall_risk, plain_points, plain_steps)
 
     summary = f"{len(port_lines)} open port(s) found"
     log_file = log_scan("network_scan", ip, log_buffer, summary)
@@ -1465,7 +1063,7 @@ def detect_site_languages(html: str, headers: dict) -> dict:
     findings = {"Backend / Language": [], "CMS / Platform": [], "Frontend": []}
 
     backend_signatures = [
-        ("PHP",               [".php", "phpsessid", "x-powered-by:php"]),
+        ("PHP",               [".php", "phpsessid"]),
         ("ASP.NET (.NET/C#)", ["__viewstate", ".aspx", "x-aspnet-version"]),
         ("Java (JSP/Servlet)",["jsessionid", ".jsp", ".do;"]),
         ("Ruby on Rails",     ["csrf-param", "authenticity_token", "_rails_session"]),
@@ -1478,7 +1076,7 @@ def detect_site_languages(html: str, headers: dict) -> dict:
             findings["Backend / Language"].append(lang)
 
     cms_signatures = [
-        ("WordPress", ["wp-content", "wp-includes", "wp-json", "wordpress"]),
+        ("WordPress", ["wp-content", "wp-includes", "wp-json"]),
         ("Drupal",    ["drupal.settings", "/sites/default/files", "x-generator:drupal"]),
         ("Joomla",    ["/media/jui/", "joomla"]),
         ("Magento",   ["mage.cookies", "/skin/frontend/", "x-magento"]),
@@ -1517,66 +1115,37 @@ def probe_common_paths(target: str) -> list:
     headers at all.
     """
     probes = [
-        # Only specific filenames/folder structures unique enough to a
-        # platform that a real hit is a strong signal. Generic guesses
-        # like "/administrator/", "/cgi-bin/", "/user/login" were removed
-        # after testing showed real sites (github.com) return 200 for
-        # them (likely deceptive/anti-scanning responses, or unrelated
-        # legacy routing) despite running none of these technologies —
-        # a false-positive risk no amount of baseline-checking fixes if
-        # the path itself is too common to begin with.
         ("/wp-login.php",        "WordPress"),
         ("/wp-json/",            "WordPress (REST API exposed)"),
         ("/xmlrpc.php",          "WordPress (XML-RPC exposed)"),
+        ("/administrator/",      "Joomla"),
+        ("/user/login",          "Drupal"),
         ("/sites/default/",      "Drupal"),
+        ("/cdn-cgi/",            "Cloudflare (proxy)"),
         ("/_next/static/",       "Next.js (React)"),
+        ("/cgi-bin/",            "CGI-based backend"),
     ]
-    def _probe_one(base: str, path: str):
-        """Returns (status_code, content_length) or (None, None) on error."""
-        try:
-            req = urllib.request.Request(
-                base + path,
-                headers={"User-Agent": "Mozilla/5.0 (Zsploit-Recon)"},
-                method="HEAD",
-            )
-            with urllib.request.urlopen(req, timeout=4) as resp:
-                return resp.status, resp.headers.get("Content-Length")
-        except urllib.error.HTTPError as e:
-            return e.code, e.headers.get("Content-Length") if e.headers else None
-        except Exception:
-            return None, None
-
     found = []
     for scheme in ("https", "http"):
         base = f"{scheme}://{target}"
-
-        # Baseline: a guaranteed-nonexistent path. Many sites (GitHub
-        # included) return 200 or a redirect for EVERY path instead of a
-        # real 404 ("soft 404s"), which would otherwise false-positive
-        # every single probe below. If the site's "nothing here" response
-        # looks the same as a real page, we can't trust a bare status code.
-        baseline_path = f"/zsploit-recon-check-{random.randint(10**8, 10**9)}"
-        baseline_status, baseline_len = _probe_one(base, baseline_path)
-
-        reached = baseline_status is not None
+        reached = False
         for path, label in probes:
-            status, length = _probe_one(base, path)
-            if status is None:
-                continue
-            reached = True
-            if status >= 400:
-                continue
-            # Only count this as a real signal if it's distinguishable
-            # from how the site responds to a path that can't possibly
-            # exist — different status code, or (same status) a
-            # meaningfully different response size.
-            if baseline_status is not None and status == baseline_status:
-                if length is not None and baseline_len is not None and length != baseline_len:
+            try:
+                req = urllib.request.Request(
+                    base + path,
+                    headers={"User-Agent": "Mozilla/5.0 (Zsploit-Recon)"},
+                    method="HEAD",
+                )
+                with urllib.request.urlopen(req, timeout=4) as resp:
+                    reached = True
+                    if resp.status < 400:
+                        found.append(label)
+            except urllib.error.HTTPError as e:
+                reached = True
+                if e.code < 400:
                     found.append(label)
-                # same status AND same/unknown length → indistinguishable
-                # from the baseline, almost certainly a soft-404, skip it
+            except Exception:
                 continue
-            found.append(label)
         if reached:
             break
     return sorted(set(found))
@@ -1696,18 +1265,18 @@ def run_website_recon(target: str):
 
     # --- Consolidated Architecture Summary ---
     print(bold(cyan("\n    ══════ Website Architecture Summary ══════")))
-    print(f"    {yellow('Target'.ljust(22))}{white(target)}")
-    print(f"    {yellow('Hosted IP'.ljust(22))}{white(resolved_ip)}")
-    print(f"    {yellow('Hosting provider'.ljust(22))}{white(hosting_org or 'unknown')}")
-    print(f"    {yellow('Web server'.ljust(22))}{white(web_server)}")
+    print(f"    {yellow('Target'.ljust(18))}{white(target)}")
+    print(f"    {yellow('Hosted IP'.ljust(18))}{white(resolved_ip)}")
+    print(f"    {yellow('Hosting provider'.ljust(18))}{white(hosting_org or 'unknown')}")
+    print(f"    {yellow('Web server'.ljust(18))}{white(web_server)}")
 
     backend_list = sorted(set(site_langs.get("Backend / Language", []) + guess))
     cms_list = sorted(set(site_langs.get("CMS / Platform", [])))
     frontend_list = sorted(set(site_langs.get("Frontend", [])))
 
-    print(f"    {yellow('Backend language(s)'.ljust(22))}{white(', '.join(backend_list) or 'not detected')}")
-    print(f"    {yellow('CMS / Platform'.ljust(22))}{white(', '.join(cms_list) or 'not detected')}")
-    print(f"    {yellow('Frontend tech'.ljust(22))}{white(', '.join(frontend_list) or 'not detected')}")
+    print(f"    {yellow('Backend language(s)'.ljust(18))}{white(', '.join(backend_list) or 'not detected')}")
+    print(f"    {yellow('CMS / Platform'.ljust(18))}{white(', '.join(cms_list) or 'not detected')}")
+    print(f"    {yellow('Frontend tech'.ljust(18))}{white(', '.join(frontend_list) or 'not detected')}")
 
     if not (backend_list or cms_list or frontend_list):
         print(yellow(
@@ -1716,20 +1285,6 @@ def run_website_recon(target: str):
             "        common, and generally a GOOD security practice, not a bug\n"
             "        in this scan)."
         ))
-
-    recon_points = [f"Your website is hosted by {hosting_org or 'an unidentified provider'}, at address {resolved_ip}."]
-    if cms_list:
-        recon_points.append(f"It's built on {', '.join(cms_list)} — a popular website platform, which is fine, but keep it updated.")
-    if backend_list:
-        recon_points.append(f"The site uses {', '.join(backend_list)} behind the scenes.")
-    if not (backend_list or cms_list or frontend_list):
-        recon_points.append("We couldn't identify the website's technology from the outside — often a sign the hosting provider is actively hiding this information, which is a good thing.")
-    print_plain_summary(
-        "Website Recon",
-        "Low",
-        recon_points,
-        ["This scan only looks at what's publicly visible — it does not check your website's actual source code."]
-    )
 
     print(bold(red(
         "\n[i] Note: this is network-visible fingerprinting, not a source-code "
@@ -1768,23 +1323,16 @@ def run_website_copy(target: str):
 
     print(yellow("\n[Wget] Mirroring site (pages, CSS, JS, images) ..."))
     log_buffer = [f"=== Website Copy: {target} ===\n"]
-    # --level caps recursion depth and --quota caps total download size —
-    # both needed because some real sites (confirmed via testing: pypi.org's
-    # search-filter combinations) generate effectively unlimited crawlable
-    # URLs, which --no-parent alone does nothing to stop. The 10-minute
-    # run_cmd timeout is a final backstop in case even that isn't enough.
     wget_cmd = (
         f"wget --mirror --convert-links --adjust-extension "
-        f"--page-requisites --no-parent --level=3 --quota=200m "
-        f"--tries=2 --timeout=15 "
+        f"--page-requisites --no-parent --tries=2 --timeout=15 "
         f"-e robots=on -P {base_dir} https://{target}"
     )
-    print(yellow("    (capped at 3 levels deep / 200 MB / 10 minutes, to stay safe on any site)"))
-    ret = run_cmd(wget_cmd, log_buffer, timeout=600)
-    if ret not in (0, 124):  # 124 = our own timeout; don't retry that case over HTTP too
+    ret = run_cmd(wget_cmd, log_buffer)
+    if ret != 0:
         print(yellow("[!] HTTPS mirror had issues, retrying with HTTP ..."))
         wget_cmd_http = wget_cmd.replace("https://", "http://")
-        run_cmd(wget_cmd_http, log_buffer, timeout=600)
+        run_cmd(wget_cmd_http, log_buffer)
 
     # ── Summarize what got copied ──────────────────
     file_count = 0
@@ -1865,21 +1413,24 @@ def run_web_vuln_scan(ip: str):
         ran_anything = True
 
     if ensure_tool("nmap", "Nmap", install_nmap):
-        if not diagnose_nmap():
-            print(yellow(
-                "[i] Diagnostic test (against scanme.nmap.org) failed — that "
-                "doesn't necessarily mean your target will fail too. Trying anyway ..."
-            ))
-        print(yellow("\n[Nmap] Running HTTP NSE script scan (http-vuln*, http-enum, http-headers) ..."))
-        log_buffer.append("\n=== Nmap HTTP NSE scripts ===\n")
-        route_flags = nmap_route_workaround_flags()
-        run_cmd(
-            f"nmap -p80,443,8080,8443 -v --stats-every 10s --host-timeout 5m "
-            f"{route_flags} --script "
-            f"\"http-vuln*,http-enum,http-headers,http-title,ssl-cert\" {ip}",
-            log_buffer
-        )
-        ran_anything = True
+        if diagnose_nmap():
+            print(yellow("\n[Nmap] Running HTTP NSE script scan (http-vuln*, http-enum, http-headers) ..."))
+            log_buffer.append("\n=== Nmap HTTP NSE scripts ===\n")
+            # Must specify scan type explicitly — nmap defaults to -sS (SYN scan)
+            # which needs raw sockets and fails silently on Termux/Android.
+            # Same logic as run_vulnerability_scan: use -sT (TCP Connect) when
+            # raw sockets are unavailable (Termux, or non-root on Kali).
+            is_root_web = (hasattr(os, "geteuid") and os.geteuid() == 0)
+            has_raw_web = is_root_web and ENV != "termux"
+            scan_type_web = "-sS" if has_raw_web else "-sT"
+            run_cmd(
+                f"nmap {scan_type_web} -Pn -p80,443,8080,8443 --script "
+                f"\"http-vuln*,http-enum,http-headers,http-title,ssl-cert\" {ip}",
+                log_buffer
+            )
+            ran_anything = True
+        else:
+            print(red("[!] Skipping Nmap HTTP scripts — nmap itself isn't working (see diagnosis above)."))
 
     if not ran_anything:
         print(red("[!] No web-scanning tools available. Install Nikto and/or Nmap first."))
@@ -1887,23 +1438,6 @@ def run_web_vuln_scan(ip: str):
         finding_count = len(re.findall(r"^\+ ", "".join(log_buffer), re.MULTILINE))
         print(white("\n    ── Findings Summary ──"))
         print(f"    {yellow('Nikto findings'.ljust(18))}{white(str(finding_count))}")
-
-        if finding_count == 0:
-            web_risk = "Low"
-            web_points = ["No issues were flagged on the website's web server — nothing obvious stands out."]
-            web_steps = []
-        elif finding_count <= 3:
-            web_risk = "Medium"
-            web_points = [f"The scan flagged {finding_count} small item(s) — things like missing security headers or minor misconfigurations."]
-            web_steps = ["Review the full log for details — these are usually quick, low-risk fixes."]
-        else:
-            web_risk = "High"
-            web_points = [f"The scan flagged {finding_count} items — a higher number worth reviewing properly, as it may include outdated software versions or exposed files."]
-            web_steps = [
-                "Check the full log (saved below) for the specific issues.",
-                "Prioritize anything mentioning an outdated software version or an exposed admin/config file.",
-            ]
-        print_plain_summary("Website Security Scan", web_risk, web_points, web_steps)
 
         log_file = log_scan("web_scan", ip, log_buffer, f"{finding_count} Nikto finding(s)")
         if log_file:
@@ -2051,36 +1585,19 @@ def launch_metasploit(ip: str):
         print(red("[!] Metasploit (msfconsole) not found — skipping."))
         return
     print(bold(cyan(f"\n[*] Launching Metasploit against {ip} ...")))
-
-    # Try to get Metasploit's database connected so 'vulns' and other
-    # DB-backed features work. Best-effort: if this fails, we still
-    # guarantee a real scan below regardless of DB status.
-    if shutil.which("msfdb"):
-        print(yellow("[*] Initializing Metasploit database (one-time setup if needed) ..."))
-        os.system("msfdb init >/dev/null 2>&1")
-
     print(yellow("    Type 'exit' inside msfconsole to return to Z-Sploit.\n"))
     pause(1)
-
-    # Apply the same Termux/root-awareness used for every other nmap call
-    # in this script: -O needs raw sockets (unavailable on Termux even as
-    # root), and without the route-workaround flags, this would hit the
-    # identical 'failed to determine route' failure fixed elsewhere.
-    is_root = (hasattr(os, "geteuid") and os.geteuid() == 0)
-    has_raw_sockets = is_root and ENV != "termux"
-    route_flags = nmap_route_workaround_flags()
-    nmap_flags = f"-sV -O {route_flags}".strip() if has_raw_sockets else f"-sT -sV {route_flags}".strip()
-
     rc_script = f"/tmp/zsploit_msf_{ip.replace('.','_')}.rc"
+    # db_nmap flags must follow the same raw-socket rules as direct nmap:
+    # -sS (default) and -O both need raw sockets — fail on Termux/non-root.
+    # Use -sT (TCP Connect) always; add -O only when raw sockets are available.
+    is_root_msf = (hasattr(os, "geteuid") and os.geteuid() == 0)
+    has_raw_msf = is_root_msf and ENV != "termux"
+    msf_scan_type = "-sS" if has_raw_msf else "-sT"
+    msf_os_flag   = "-O"  if has_raw_msf else ""
     with open(rc_script, "w") as f:
         f.write(f"setg RHOSTS {ip}\n")
-        f.write("db_status\n")
-        # IMPORTANT: plain 'nmap', not 'db_nmap'. db_nmap silently does
-        # NOTHING if the database isn't connected (just prints
-        # "Database not connected" and skips the actual scan) — using
-        # plain nmap here means a real scan always happens regardless
-        # of whether the DB setup above succeeded.
-        f.write(f"nmap {nmap_flags} {ip}\n")
+        f.write(f"db_nmap {msf_scan_type} -Pn -sV {msf_os_flag} {ip}\n".replace("  ", " "))
         f.write("vulns\n")
     os.system(f"msfconsole -r {rc_script}")
     try:
@@ -2092,57 +1609,35 @@ def launch_metasploit(ip: str):
 #  Main Flow
 # ─────────────────────────────────────────────
 def get_ip() -> str:
-    last_target = load_config().get("last_target", "")
-    prompt = (
-        f"\n[?] Enter target IP address or hostname [{last_target}]: "
-        if last_target else
-        "\n[?] Enter target IP address or hostname: "
-    )
     while True:
-        ip = input(bold(prompt)).strip()
+        ip = input(bold("\n[?] Enter target IP address or hostname: ")).strip()
         if ip.lower() == "help":
             show_help()
             continue
-        if not ip and last_target:
-            # Pressing Enter reuses the last target — this is the actual
-            # point of saving last_target; previously it was written to
-            # config but never read back anywhere, making it pointless.
-            return last_target
         if ip and validate_ip(ip):
             return ip
         print(red("    Invalid IP / hostname. Please try again."))
 
 
-MENU_ITEMS = [
-    ("1",  "Network Vulnerability Scan", "Nmap — multi-technique"),
-    ("2",  "Web Vulnerability Scan",     "Nikto + Nmap HTTP scripts"),
-    ("3",  "System Vulnerability Scan",  "Lynis — local host only"),
-    ("4",  "IP Trace",                   "WHOIS + Traceroute + rDNS"),
-    ("5",  "Full Remote Audit",          "1 + 2 + 4 + Metasploit"),
-    ("6",  "Website Recon",              "Tech stack + Hosting profile"),
-    ("7",  "Website Copy",               "Full mirror → own folder + info.txt"),
-    ("8",  "Scan History",               "Review past scans & logs"),
-    ("9",  "Settings",                   "Nmap timing, auto-logging, theme"),
-    ("10", "Help",                       None),
-    ("11", "Update",                     "git pull from GitHub"),
-    ("12", "Exit",                       None),
-]
-
-
 def print_menu():
     print(bold(cyan("\n[?] Select an action:")))
-    num_width = max(len(n) for n, _, _ in MENU_ITEMS)
-    label_width = max(len(label) for _, label, _ in MENU_ITEMS) + 2
-    for num, label, desc in MENU_ITEMS:
-        line = f"    {white(num.rjust(num_width))}  {label}"
-        if desc:
-            line += " " * (label_width - len(label)) + f"({desc})"
-        print(line)
+    print(f"    {white('1')}  Network Vulnerability Scan  (Nmap — multi-technique)")
+    print(f"    {white('2')}  Web Vulnerability Scan      (Nikto + Nmap HTTP scripts)")
+    print(f"    {white('3')}  System Vulnerability Scan   (Lynis — local host only)")
+    print(f"    {white('4')}  IP Trace                    (WHOIS + Traceroute + rDNS)")
+    print(f"    {white('5')}  Full Remote Audit           (1 + 2 + 4 + Metasploit)")
+    print(f"    {white('6')}  Website Recon               (Tech stack + Hosting profile)")
+    print(f"    {white('7')}  Website Copy                (Full mirror → own folder + info.txt)")
+    print(f"    {white('8')}  Scan History                 (Review past scans & logs)")
+    print(f"    {white('9')}  Settings                     (Nmap timing, auto-logging)")
+    print(f"    {white('10')} Help")
+    print(f"    {white('11')} Update                      (git pull from GitHub)")
+    print(f"    {white('12')} Exit")
 
 
 def choose_action() -> str:
     print_menu()
-    valid = tuple(num for num, _, _ in MENU_ITEMS)
+    valid = ("1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12")
     while True:
         choice = input(bold("\n    Your choice [1-12]: ")).strip().lower()
         if choice == "help":
@@ -2171,12 +1666,9 @@ def main():
     # Step 0 — apply the saved color theme before anything else prints
     apply_theme(load_config().get("theme", "classic"))
 
-    # --help / -h and --version command line flags
+    # --help / -h command line flag
     if len(sys.argv) > 1 and sys.argv[1] in ("--help", "-h"):
         show_help()
-        sys.exit(0)
-    if len(sys.argv) > 1 and sys.argv[1] in ("--version", "-v"):
-        print(f"Z-Sploit v{ZSPLOIT_VERSION}")
         sys.exit(0)
 
     # Step 1 — dependency checks
